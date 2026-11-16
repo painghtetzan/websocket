@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>WS test</title>
+  <script src="https://cdn.jsdelivr.net/npm/@msgpack/msgpack@2.8.0/dist.es5+umd/msgpack.min.js"></script>
+</head>
+<body>
+  <input id="ticker" value="BTC">
+  <button onclick="send('subscribe')">Subscribe</button>
+  <button onclick="send('unsubscribe')">Unsubscribe</button>
+  <button onclick="sendBad()">Send bad message</button>
+  <pre id="log" style="height:400px;overflow:auto;border:1px solid #888"></pre>
+
+  <script>
+    const log = (t) => {
+      const el = document.getElementById("log");
+      el.textContent += t + "\n";
+      el.scrollTop = el.scrollHeight;
+    };
+
+    const ws = new WebSocket("ws://127.0.0.1:3000/ws");
+    ws.binaryType = "arraybuffer"; // server sends binary frames
+
+    ws.onopen = () => log("connected");
+    ws.onclose = () => log("disconnected");
+    ws.onerror = () => log("error");
+
+    ws.onmessage = (e) => {
+      const msg = MessagePack.decode(new Uint8Array(e.data));
+      log(JSON.stringify(msg));
+    };
+
+    function send(type) {
+      const ticker = document.getElementById("ticker").value;
+      ws.send(JSON.stringify({ type, ticker })); // text frame -> JSON path
+    }
+
+    function sendBad() {
+      ws.send("hello"); // should return an invalid_message error
+    }
+  </script>
+</body>
+</html>

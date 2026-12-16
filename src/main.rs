@@ -7,6 +7,7 @@ use axum::{
     routing::get,
     Router,
 };
+use reqwest::Client;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -40,6 +41,7 @@ enum ServerMessage {
     PriceUpdate {
         ticker: String,
         name: String,
+        ticker_type:String,
         price: f64,
         change: Option<f64>,
         change_pct: Option<f64>,
@@ -51,8 +53,8 @@ enum ServerMessage {
         turnover_rate: Option<f64>,
         pe_ratio: Option<f64>,
         eps: Option<f64>,
-        total_shares: Option<u64>,
-        float_shares: Option<u64>,
+        total_shares:  Option<f64>,
+        float_shares: Option<f64>,
         all_time_high: f64,
         all_time_low: f64,
     },
@@ -257,51 +259,6 @@ struct AppState {
 
 // ---------- FAKE PRICE FEED (replaced by the real fetcher later) ----------
 
-fn spawn_fake_prices(state: Arc<AppState>) {
-    tokio::spawn(async move {
-        let tickers = [("BTC", 67000.0), ("ETH", 3200.0), ("AAPL", 190.0)];
-        let mut tick: u64 = 0;
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-
-        loop {
-            interval.tick().await;
-            tick += 1;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            for (ticker, base) in tickers {
-                let Some(name) = ticker_name(ticker) else {
-                    tracing::error!("Missing display name for ticker {ticker}");
-                    continue;
-                };
-                let price = base + ((tick % 10) as f64 - 5.0) * base * 0.001;
-                let msg = ServerMessage::PriceUpdate {
-                    ticker: ticker.to_string(),
-                    name: name.to_string(),
-                    price,
-                    change: Some(price - base),
-                    change_pct: Some((price - base) / base * 100.0),
-                    updated_at: now,
-                    volume: None,
-                    avg_volume: None,
-                    market_cap: Some(price * 1_000_000.0),
-                    turnover: Some(5_000_000.0),
-                    turnover_rate: Some(0.5),
-                    pe_ratio: None,
-                    eps: None,
-                    total_shares: Some(1_000_000),
-                    float_shares: None,
-                    all_time_high: base * 1.5,
-                    all_time_low: base * 0.2,
-                };
-                state.registry.lock().unwrap().publish(ticker, msg);
-            }
-        }
-    });
-}
-
 
 fn spawn_binance_feed(state: Arc<AppState>) {
     tokio::spawn(async move {
@@ -433,6 +390,7 @@ fn spawn_binance_feed(state: Arc<AppState>) {
                                 let msg = ServerMessage::PriceUpdate {
                                     ticker: ticker.to_string(),
                                     name: name.to_string(),
+                                    ticker_type: "crypto".to_string(),
                                     price,
                                     change: Some(change),
                                     change_pct: Some(change_pct),
@@ -463,7 +421,27 @@ fn spawn_binance_feed(state: Arc<AppState>) {
         }
     });
 }
-fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MetricDetails {
+    #[serde(rename = "marketCapitalization")]
+    pub market_capitalization: Option<f64>,
+
+    #[serde(rename = "peBasicExclExtraTTM")]
+    pub pe_basic_ex_extra_ttm: Option<f64>,
+
+    #[serde(rename = "epsTTM")]
+    pub eps_ttm: Option<f64>,
+
+    #[serde(rename = "shareOutstanding")]
+    pub share_outstanding: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FinnhubMetricResponse {
+    pub metric: MetricDetails,
+}
+pub fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
     tokio::spawn(async move {
         tracing::info!("spawn_finnhub_stock_feed sequential single-ticker polling task spawned successfully!");
 
@@ -475,8 +453,9 @@ fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
             "NKE", "MCD", "SBUX", "GE", "CAT", "JNJ", "PFE", "AXP", "SPY", "QQQ"
         ];
 
-        let client = reqwest::Client::new();
+        let client = Client::new();
         let price_history: Arc<Mutex<HashMap<String, (f64, f64)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let metrics_cache: Arc<Mutex<HashMap<String, MetricDetails>>> = Arc::new(Mutex::new(HashMap::new()));
 
         loop {
             // 1. Check what tickers users are actually subscribed to right now
@@ -498,18 +477,47 @@ fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
                 continue;
             }
 
-            // 4. Iterate strictly one by one, fetching a single ticker per iteration
+            // 4. Iterate strictly one by one in round-robin order
             for symbol in symbols_to_fetch {
                 let Some(name) = ticker_name(&symbol) else {
                     tracing::warn!("Missing display name for ticker {symbol}");
                     continue;
                 };
-                let url = format!(
+
+                // Check if fundamental metrics are already cached for this symbol.
+                // If not (first time encountered/subscribed), fetch them once and store them.
+                let metric_details = {
+                    let cache = metrics_cache.lock().unwrap();
+                    cache.get(&symbol).cloned()
+                };
+
+                let metric_details = match metric_details {
+                    Some(m) => m,
+                    None => {
+                        let metric_url = format!(
+                            "https://finnhub.io/api/v1/stock/metric?symbol={}&metric=all&token={}",
+                            symbol, api_key
+                        );
+                        
+                        let mut fetched = MetricDetails::default();
+                        if let Ok(resp) = client.get(&metric_url).send().await {
+                            if let Ok(metric_resp) = resp.json::<FinnhubMetricResponse>().await {
+                                fetched = metric_resp.metric;
+                                metrics_cache.lock().unwrap().insert(symbol.clone(), fetched.clone());
+                                tracing::info!("Fetched and cached fundamental metrics for new ticker: {symbol}");
+                            }
+                        }
+                        fetched
+                    }
+                };
+
+                // Fetch live quote (standard round-robin price poll)
+                let quote_url = format!(
                     "https://finnhub.io/api/v1/quote?symbol={}&token={}",
                     symbol, api_key
                 );
 
-                if let Ok(resp) = client.get(&url).send().await {
+                if let Ok(resp) = client.get(&quote_url).send().await {
                     if let Ok(quote) = resp.json::<FinnhubQuoteResponse>().await {
                         if quote.c > 0.0 {
                             let price = quote.c;
@@ -530,30 +538,30 @@ fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
                             let msg = ServerMessage::PriceUpdate {
                                 ticker: symbol.clone(),
                                 name: name.to_string(),
+                                ticker_type: "stock".to_string(),
                                 price,
                                 change: quote.change,
                                 change_pct: quote.change_pct,
                                 updated_at: now,
                                 volume: None,
                                 avg_volume: None,
-                                market_cap: None,
+                                market_cap: metric_details.market_capitalization,
                                 turnover: None,
                                 turnover_rate: None,
-                                pe_ratio: None,
-                                eps: None,
-                                total_shares: None,
+                                pe_ratio: metric_details.pe_basic_ex_extra_ttm,
+                                eps: metric_details.eps_ttm,
+                                total_shares: metric_details.share_outstanding,
                                 float_shares: None,
                                 all_time_high: ath,
                                 all_time_low: atl,
                             };
 
-                            // Publish ONLY this specific ticker's update to its subscribers
                             state.registry.lock().unwrap().publish(&symbol, msg);
                         }
                     }
                 }
 
-                // 5. Strict 1-second pause between each single ticker request to respect the 60 RPM limit
+                // 5. Strict 1-second pause between each ticker request
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }

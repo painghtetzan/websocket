@@ -7,8 +7,8 @@ use axum::{
     routing::get,
     Router,
 };
-use reqwest::Client;
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::{
@@ -21,8 +21,10 @@ use std::{
 };
 
 use tokio::sync::mpsc;
+
 #[cfg(test)]
 mod test;
+
 // ---------- THE PROTOCOL ----------
 
 #[derive(Debug, Deserialize)]
@@ -41,7 +43,7 @@ enum ServerMessage {
     PriceUpdate {
         ticker: String,
         name: String,
-        ticker_type:String,
+        ticker_type: String,
         price: f64,
         change: Option<f64>,
         change_pct: Option<f64>,
@@ -53,7 +55,7 @@ enum ServerMessage {
         turnover_rate: Option<f64>,
         pe_ratio: Option<f64>,
         eps: Option<f64>,
-        total_shares:  Option<f64>,
+        total_shares: Option<f64>,
         float_shares: Option<f64>,
         all_time_high: f64,
         all_time_low: f64,
@@ -196,20 +198,23 @@ impl Registry {
             .collect()
     }
 
-    // A client connected.
     fn add_connection(&mut self, id: ConnId, tx: mpsc::Sender<ServerMessage>) {
         self.senders.insert(id, tx);
         self.by_conn.insert(id, HashSet::new());
         tracing::info!("connections open: {}", self.senders.len());
     }
 
-    // A client wants a ticker.
     fn subscribe(&mut self, id: ConnId, ticker: &str) {
-        self.by_ticker.entry(ticker.to_string()).or_default().insert(id);
-        self.by_conn.entry(id).or_default().insert(ticker.to_string());
+        self.by_ticker
+            .entry(ticker.to_string())
+            .or_default()
+            .insert(id);
+        self.by_conn
+            .entry(id)
+            .or_default()
+            .insert(ticker.to_string());
     }
 
-    // A client no longer wants a ticker.
     fn unsubscribe(&mut self, id: ConnId, ticker: &str) {
         self.remove_from_ticker(id, ticker);
         if let Some(tickers) = self.by_conn.get_mut(&id) {
@@ -217,7 +222,6 @@ impl Registry {
         }
     }
 
-    // A client left: erase everything about it.
     fn remove_connection(&mut self, id: ConnId) {
         if let Some(tickers) = self.by_conn.remove(&id) {
             for ticker in tickers {
@@ -228,7 +232,6 @@ impl Registry {
         tracing::info!("connections open: {}", self.senders.len());
     }
 
-    // Removes one connection from one ticker's list; deletes the list if empty.
     fn remove_from_ticker(&mut self, id: ConnId, ticker: &str) {
         if let Some(conns) = self.by_ticker.get_mut(ticker) {
             conns.remove(&id);
@@ -238,7 +241,6 @@ impl Registry {
         }
     }
 
-    // A price arrived: put it in the queue of everyone watching this ticker.
     fn publish(&self, ticker: &str, msg: ServerMessage) {
         if let Some(conns) = self.by_ticker.get(ticker) {
             for id in conns {
@@ -251,136 +253,169 @@ impl Registry {
     }
 }
 
-// Everything shared by all connections.
 struct AppState {
     registry: Mutex<Registry>,
     next_id: AtomicU64,
 }
 
-// ---------- FAKE PRICE FEED (replaced by the real fetcher later) ----------
+// ---------- BINANCE CRYPTO FEED (@aggTrade + @ticker hybrid) ----------
 
+#[derive(Deserialize)]
+#[serde(tag = "e")]
+enum BinanceEvent {
+    #[serde(rename = "24hrTicker")]
+    Ticker {
+        s: String, // Symbol, e.g., "BTCUSDT"
+        c: String, // Last price
+        p: String, // 24h price change
+        #[serde(rename = "P")]
+        change_percent: String,
+        v: String, // Base-asset volume
+        q: String, // Quote-asset volume (turnover)
+    },
+    #[serde(rename = "aggTrade")]
+    AggTrade {
+        s: String, // Symbol, e.g., "BTCUSDT"
+        p: String, // Trade price
+        #[serde(rename = "T")]
+        trade_time: u64, // Unix timestamp (ms)
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+struct CachedCryptoStats {
+    change: f64,
+    change_pct: f64,
+    volume: f64,
+    turnover: f64,
+}
 
 fn spawn_binance_feed(state: Arc<AppState>) {
     tokio::spawn(async move {
         tracing::info!("spawn_binance_feed task spawned successfully!");
         let url = "wss://stream.binance.com:9443/ws";
-        
-        let price_stats: Arc<Mutex<HashMap<String, (f64, f64)>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let mut price_stats: HashMap<String, (f64, f64)> = HashMap::new();
+        let mut stats_cache: HashMap<String, CachedCryptoStats> = HashMap::new();
+
+        let symbols = [
+            "btcusdt", "ethusdt", "solusdt", "bnbusdt", "xrpusdt",
+            "adausdt", "dogeusdt", "avaxusdt", "shibusdt", "dotusdt",
+            "linkusdt", "nearusdt", "maticusdt", "uniusdt", "ltcusdt",
+            "bchusdt", "aptusdt", "icpusdt", "suiusdt", "fetusdt",
+            "renderusdt", "imxusdt", "atomusdt", "etcusdt", "ftmusdt",
+            "xlmusdt", "grtusdt", "injusdt", "arbusdt", "opusdt",
+            "ldousdt", "filusdt", "hbarusdt", "vetusdt", "mkrusdt",
+            "aaveusdt", "algousdt", "snxusdt", "thetausdt", "egldusdt",
+            "axsusdt", "sandusdt", "crvusdt", "manausdt", "klayusdt",
+            "galausdt", "chzusdt", "enjusdt", "zilusdt",
+        ];
 
         loop {
             tracing::info!("Connecting to Binance upstream feed...");
-            
+
             match tokio_tungstenite::connect_async(url).await {
                 Ok((mut ws_stream, _)) => {
                     tracing::info!("Connected to Binance upstream!");
 
-                    // 50+ Top Famous Crypto Symbols (all lowercase string slices—no temps, no errors)
-                    let symbols = vec![
-                        "btcusdt", "ethusdt", "solusdt", "bnbusdt", "xrpusdt",
-                        "adausdt", "dogeusdt", "avaxusdt", "shibusdt", "dotusdt",
-                        "linkusdt", "nearusdt", "maticusdt", "uniusdt", "ltcusdt",
-                        "bchusdt", "aptusdt", "icpusdt", "suiusdt", "fetusdt",
-                        "renderusdt", "imxusdt", "atomusdt", "etcusdt", "ftmusdt",
-                        "xlmusdt", "grtusdt", "injusdt", "arbusdt", "opusdt",
-                        "ldousdt", "filusdt", "hbarusdt", "vetusdt", "mkrusdt",
-                        "aaveusdt", "algousdt", "snxusdt", "thetausdt", "egldusdt",
-                        "axsusdt", "sandusdt", "crvusdt", "manausdt", "atomusdt",
-                        "klayusdt", "galausdt", "chzusdt", "enjusdt", "zilusdt"
-                    ];
+                    // Subscribe to BOTH @aggTrade (instant price) and @ticker (24h stats)
+                    let mut params = Vec::with_capacity(symbols.len() * 2);
+                    for s in &symbols {
+                        params.push(format!("{s}@aggTrade"));
+                        params.push(format!("{s}@ticker"));
+                    }
 
                     let subscribe_payload = serde_json::json!({
                         "method": "SUBSCRIBE",
-                        "params": symbols.iter().map(|s| format!("{}@ticker", s)).collect::<Vec<_>>(),
+                        "params": params,
                         "id": 1
                     });
 
                     if let Ok(json_string) = serde_json::to_string(&subscribe_payload) {
-                        if ws_stream.send(tokio_tungstenite::tungstenite::Message::Text(json_string.into())).await.is_err() {
+                        if ws_stream
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                json_string.into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
                             tracing::error!("Failed to send subscription payload to Binance");
                             continue;
                         }
-                        tracing::info!("Subscribed to {} tickers on Binance!", symbols.len());
+                        tracing::info!(
+                            "Subscribed to {} symbols ({} streams) on Binance!",
+                            symbols.len(),
+                            params.len()
+                        );
                     }
 
                     while let Some(msg) = ws_stream.next().await {
-                        if let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = msg {
-                            if let Ok(ticker_update) =
-                                serde_json::from_str::<BinanceTickerUpdate>(&text)
-                            {
-                                let (Ok(price), Ok(change), Ok(change_pct), Ok(volume), Ok(turnover)) = (
-                                    ticker_update.c.parse::<f64>(),
-                                    ticker_update.p.parse::<f64>(),
-                                    ticker_update.change_percent.parse::<f64>(),
-                                    ticker_update.v.parse::<f64>(),
-                                    ticker_update.q.parse::<f64>(),
-                                ) else {
-                                    tracing::warn!("Ignoring Binance ticker update with invalid numeric data");
+                        let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = msg else {
+                            continue;
+                        };
+                        let Ok(event) = serde_json::from_str::<BinanceEvent>(&text) else {
+                            continue;
+                        };
+
+                        match event {
+                            BinanceEvent::Ticker {
+                                s,
+                                c,
+                                p,
+                                change_percent,
+                                v,
+                                q,
+                            } => {
+                                let (
+                                    Ok(price),
+                                    Ok(change),
+                                    Ok(change_pct),
+                                    Ok(volume),
+                                    Ok(turnover),
+                                ) = (
+                                    c.parse::<f64>(),
+                                    p.parse::<f64>(),
+                                    change_percent.parse::<f64>(),
+                                    v.parse::<f64>(),
+                                    q.parse::<f64>(),
+                                )
+                                else {
                                     continue;
                                 };
+
                                 if price <= 0.0 || !price.is_finite() {
-                                    tracing::warn!("Ignoring Binance ticker update with invalid price");
                                     continue;
                                 }
 
-                                let symbol_upper = ticker_update.s.to_uppercase();
-                                
-                                let ticker = match symbol_upper.as_str() {
-                                    "BTCUSDT" => "BTC",
-                                    "ETHUSDT" => "ETH",
-                                    "SOLUSDT" => "SOL",
-                                    "BNBUSDT" => "BNB",
-                                    "XRPUSDT" => "XRP",
-                                    "ADAUSDT" => "ADA",
-                                    "DOGEUSDT" => "DOGE",
-                                    "AVAXUSDT" => "AVAX",
-                                    "SHIBUSDT" => "SHIB",
-                                    "DOTUSDT" => "DOT",
-                                    "LINKUSDT" => "LINK",
-                                    "NEARUSDT" => "NEAR",
-                                    "MATICUSDT" => "MATIC",
-                                    "UNIUSDT" => "UNI",
-                                    "LTCUSDT" => "LTC",
-                                    "BCHUSDT" => "BCH",
-                                    "APTUSDT" => "APT",
-                                    "ICPUSDT" => "ICP",
-                                    "SUIUSDT" => "SUI",
-                                    "FETUSDT" => "FET",
-                                    "RENDERUSDT" => "RENDER",
-                                    "IMXUSDT" => "IMX",
-                                    "ATOMUSDT" => "ATOM",
-                                    "ETCUSDT" => "ETC",
-                                    "FTMUSDT" => "FTM",
-                                    "XLMUSDT" => "XLM",
-                                    "GRTUSDT" => "GRT",
-                                    "INJUSDT" => "INJ",
-                                    "ARBUSDT" => "ARB",
-                                    "OPUSDT" => "OP",
-                                    "LDOUSDT" => "LDO",
-                                    "FILUSDT" => "FIL",
-                                    "HBARUSDT" => "HBAR",
-                                    "VETUSDT" => "VET",
-                                    "MKRUSDT" => "MKR",
-                                    "AAVEUSDT" => "AAVE",
-                                    "ALGOUSDT" => "ALGO",
-                                    "SNXUSDT" => "SNX",
-                                    "THETAUSDT" => "THETA",
-                                    "EGLDUSDT" => "EGLD",
-                                    "AXSUSDT" => "AXS",
-                                    "SANDUSDT" => "SAND",
-                                    _ => continue,
+                                let symbol_upper = s.to_uppercase();
+                                let Some(ticker) = symbol_upper.strip_suffix("USDT") else {
+                                    continue;
                                 };
                                 let Some(name) = ticker_name(ticker) else {
-                                    tracing::warn!("Missing display name for ticker {ticker}");
                                     continue;
                                 };
 
-                                let (ath, atl) = {
-                                    let mut stats = price_stats.lock().unwrap();
-                                    let entry = stats.entry(ticker.to_string()).or_insert((price, price));
-                                    if price > entry.0 { entry.0 = price; }
-                                    if price < entry.1 { entry.1 = price; }
-                                    *entry
-                                };
+                                // Update cached 24h stats for @aggTrade to reuse
+                                stats_cache.insert(
+                                    ticker.to_string(),
+                                    CachedCryptoStats {
+                                        change,
+                                        change_pct,
+                                        volume,
+                                        turnover,
+                                    },
+                                );
+
+                                let entry = price_stats
+                                    .entry(ticker.to_string())
+                                    .or_insert((price, price));
+                                if price > entry.0 {
+                                    entry.0 = price;
+                                }
+                                if price < entry.1 {
+                                    entry.1 = price;
+                                }
+                                let (ath, atl) = *entry;
 
                                 let now = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
@@ -410,6 +445,59 @@ fn spawn_binance_feed(state: Arc<AppState>) {
 
                                 state.registry.lock().unwrap().publish(ticker, msg);
                             }
+
+                            BinanceEvent::AggTrade { s, p, trade_time } => {
+                                let Ok(price) = p.parse::<f64>() else {
+                                    continue;
+                                };
+                                if price <= 0.0 || !price.is_finite() {
+                                    continue;
+                                }
+
+                                let symbol_upper = s.to_uppercase();
+                                let Some(ticker) = symbol_upper.strip_suffix("USDT") else {
+                                    continue;
+                                };
+                                let Some(name) = ticker_name(ticker) else {
+                                    continue;
+                                };
+
+                                let entry = price_stats
+                                    .entry(ticker.to_string())
+                                    .or_insert((price, price));
+                                if price > entry.0 {
+                                    entry.0 = price;
+                                }
+                                if price < entry.1 {
+                                    entry.1 = price;
+                                }
+                                let (ath, atl) = *entry;
+
+                                let cached = stats_cache.get(ticker).copied();
+
+                                let msg = ServerMessage::PriceUpdate {
+                                    ticker: ticker.to_string(),
+                                    name: name.to_string(),
+                                    ticker_type: "crypto".to_string(),
+                                    price,
+                                    change: cached.map(|st| st.change),
+                                    change_pct: cached.map(|st| st.change_pct),
+                                    updated_at: trade_time / 1000,
+                                    volume: cached.map(|st| st.volume),
+                                    avg_volume: None,
+                                    market_cap: None,
+                                    turnover: cached.map(|st| st.turnover),
+                                    turnover_rate: None,
+                                    pe_ratio: None,
+                                    eps: None,
+                                    total_shares: None,
+                                    float_shares: None,
+                                    all_time_high: ath,
+                                    all_time_low: atl,
+                                };
+
+                                state.registry.lock().unwrap().publish(ticker, msg);
+                            }
                         }
                     }
                 }
@@ -421,6 +509,8 @@ fn spawn_binance_feed(state: Arc<AppState>) {
         }
     });
 }
+
+// ---------- FINNHUB STOCK FEED ----------
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct MetricDetails {
@@ -441,141 +531,13 @@ pub struct MetricDetails {
 pub struct FinnhubMetricResponse {
     pub metric: MetricDetails,
 }
-pub fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
-    tokio::spawn(async move {
-        tracing::info!("spawn_finnhub_stock_feed sequential single-ticker polling task spawned successfully!");
-
-        let master_symbols = vec![
-            "AAPL", "NVDA", "MSFT", "TSLA", "AMZN", "GOOGL", "META", "NFLX", "AMD", "INTC",
-            "PLTR", "COIN", "JPM", "V", "MA", "DIS", "BA", "PYPL", "SQ", "ROKU",
-            "SHOP", "SNAP", "UBER", "LYFT", "ABNB", "DASH", "PINS", "IBM", "ORCL", "CRM",
-            "ADBE", "QCOM", "CSCO", "PEP", "KO", "WMT", "T", "VZ", "XOM", "CVX",
-            "NKE", "MCD", "SBUX", "GE", "CAT", "JNJ", "PFE", "AXP", "SPY", "QQQ"
-        ];
-
-        let client = Client::new();
-        let price_history: Arc<Mutex<HashMap<String, (f64, f64)>>> = Arc::new(Mutex::new(HashMap::new()));
-        let metrics_cache: Arc<Mutex<HashMap<String, MetricDetails>>> = Arc::new(Mutex::new(HashMap::new()));
-
-        loop {
-            // 1. Check what tickers users are actually subscribed to right now
-            let active_subs = {
-                let registry = state.registry.lock().unwrap();
-                registry.get_active_subscribers()
-            };
-
-            // 2. Filter master list to only active symbols
-            let symbols_to_fetch: Vec<String> = master_symbols
-                .iter()
-                .map(|s| (*s).to_string())
-                .filter(|s| active_subs.contains(s))
-                .collect();
-
-            // 3. If no one is watching anything, take a nap and check again later
-            if symbols_to_fetch.is_empty() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-
-            // 4. Iterate strictly one by one in round-robin order
-            for symbol in symbols_to_fetch {
-                let Some(name) = ticker_name(&symbol) else {
-                    tracing::warn!("Missing display name for ticker {symbol}");
-                    continue;
-                };
-
-                // Check if fundamental metrics are already cached for this symbol.
-                // If not (first time encountered/subscribed), fetch them once and store them.
-                let metric_details = {
-                    let cache = metrics_cache.lock().unwrap();
-                    cache.get(&symbol).cloned()
-                };
-
-                let metric_details = match metric_details {
-                    Some(m) => m,
-                    None => {
-                        let metric_url = format!(
-                            "https://finnhub.io/api/v1/stock/metric?symbol={}&metric=all&token={}",
-                            symbol, api_key
-                        );
-                        
-                        let mut fetched = MetricDetails::default();
-                        if let Ok(resp) = client.get(&metric_url).send().await {
-                            if let Ok(metric_resp) = resp.json::<FinnhubMetricResponse>().await {
-                                fetched = metric_resp.metric;
-                                metrics_cache.lock().unwrap().insert(symbol.clone(), fetched.clone());
-                                tracing::info!("Fetched and cached fundamental metrics for new ticker: {symbol}");
-                            }
-                        }
-                        fetched
-                    }
-                };
-
-                // Fetch live quote (standard round-robin price poll)
-                let quote_url = format!(
-                    "https://finnhub.io/api/v1/quote?symbol={}&token={}",
-                    symbol, api_key
-                );
-
-                if let Ok(resp) = client.get(&quote_url).send().await {
-                    if let Ok(quote) = resp.json::<FinnhubQuoteResponse>().await {
-                        if quote.c > 0.0 {
-                            let price = quote.c;
-                            
-                            let (ath, atl) = {
-                                let mut hist = price_history.lock().unwrap();
-                                let entry = hist.entry(symbol.clone()).or_insert((price, price));
-                                if price > entry.0 { entry.0 = price; }
-                                if price < entry.1 { entry.1 = price; }
-                                *entry
-                            };
-
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs();
-
-                            let msg = ServerMessage::PriceUpdate {
-                                ticker: symbol.clone(),
-                                name: name.to_string(),
-                                ticker_type: "stock".to_string(),
-                                price,
-                                change: quote.change,
-                                change_pct: quote.change_pct,
-                                updated_at: now,
-                                volume: None,
-                                avg_volume: None,
-                                market_cap: metric_details.market_capitalization,
-                                turnover: None,
-                                turnover_rate: None,
-                                pe_ratio: metric_details.pe_basic_ex_extra_ttm,
-                                eps: metric_details.eps_ttm,
-                                total_shares: metric_details.share_outstanding,
-                                float_shares: None,
-                                all_time_high: ath,
-                                all_time_low: atl,
-                            };
-
-                            state.registry.lock().unwrap().publish(&symbol, msg);
-                        }
-                    }
-                }
-
-                // 5. Strict 1-second pause between each ticker request
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    });
-}
 
 #[derive(Deserialize)]
 struct FinnhubQuoteResponse {
     #[serde(rename = "c")]
-    c: f64, // Current price
-    #[serde(rename = "h")]
-    _h: f64, // High price of the day
-    #[serde(rename = "l")]
-    _l: f64, // Low price of the day
+    c: f64, // Current / last close price
+    #[serde(rename = "pc")]
+    pc: Option<f64>, // Previous close
     #[serde(rename = "d")]
     change: Option<f64>,
     #[serde(rename = "dp")]
@@ -583,14 +545,268 @@ struct FinnhubQuoteResponse {
 }
 
 #[derive(Deserialize)]
-struct BinanceTickerUpdate {
-    s: String, // Symbol, e.g., "BTCUSDT"
-    c: String, // Last price
-    p: String, // Price change
-    #[serde(rename = "P")]
-    change_percent: String,
-    v: String, // Base-asset volume
-    q: String, // Quote-asset volume
+struct FinnhubWsMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    data: Option<Vec<FinnhubTrade>>,
+}
+
+#[derive(Deserialize)]
+struct FinnhubTrade {
+    s: String, // Symbol (e.g. "AAPL")
+    p: f64,    // Last trade price
+    v: f64,    // Volume
+    t: u64,    // Unix timestamp (ms)
+}
+
+#[derive(Clone, Default)]
+struct CachedStockInfo {
+    prev_close: Option<f64>,
+    metrics: MetricDetails,
+}
+
+pub fn spawn_finnhub_stock_feed(state: Arc<AppState>, api_key: String) {
+    let master_symbols: Vec<&'static str> = vec![
+        "AAPL", "NVDA", "MSFT", "TSLA", "AMZN", "GOOGL", "META", "NFLX", "AMD", "INTC",
+        "PLTR", "COIN", "JPM", "V", "MA", "DIS", "BA", "PYPL", "SQ", "ROKU",
+        "SHOP", "SNAP", "UBER", "LYFT", "ABNB", "DASH", "PINS", "IBM", "ORCL", "CRM",
+        "ADBE", "QCOM", "CSCO", "PEP", "KO", "WMT", "T", "VZ", "XOM", "CVX",
+        "NKE", "MCD", "SBUX", "GE", "CAT", "JNJ", "PFE", "AXP", "SPY", "QQQ",
+    ];
+
+    let stock_cache: Arc<Mutex<HashMap<String, CachedStockInfo>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let price_history: Arc<Mutex<HashMap<String, (f64, f64)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Task 1: One-time REST bootstrap per active ticker (fetches prev_close, initial price, & fundamentals)
+    {
+        let state = state.clone();
+        let api_key = api_key.clone();
+        let stock_cache = stock_cache.clone();
+        let price_history = price_history.clone();
+        let master_set: HashSet<&'static str> = master_symbols.iter().copied().collect();
+
+        tokio::spawn(async move {
+            let client = Client::new();
+            loop {
+                let active_subs = {
+                    let registry = state.registry.lock().unwrap();
+                    registry.get_active_subscribers()
+                };
+
+                let uncached: Vec<String> = active_subs
+                    .into_iter()
+                    .filter(|s| master_set.contains(s.as_str()))
+                    .filter(|s| !stock_cache.lock().unwrap().contains_key(s))
+                    .collect();
+
+                if uncached.is_empty() {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+
+                for symbol in uncached {
+                    let Some(name) = ticker_name(&symbol) else {
+                        continue;
+                    };
+
+                    // 1. Fetch fundamentals once
+                    let metric_url = format!(
+                        "https://finnhub.io/api/v1/stock/metric?symbol={}&metric=all&token={}",
+                        symbol, api_key
+                    );
+                    let metrics = match client.get(&metric_url).send().await {
+                        Ok(resp) => resp
+                            .json::<FinnhubMetricResponse>()
+                            .await
+                            .map(|r| r.metric)
+                            .unwrap_or_default(),
+                        Err(_) => MetricDetails::default(),
+                    };
+
+                    // 2. Fetch initial quote once (gives last close when US markets are closed + prev_close)
+                    let quote_url = format!(
+                        "https://finnhub.io/api/v1/quote?symbol={}&token={}",
+                        symbol, api_key
+                    );
+                    let mut prev_close = None;
+
+                    if let Ok(resp) = client.get(&quote_url).send().await {
+                        if let Ok(quote) = resp.json::<FinnhubQuoteResponse>().await {
+                            prev_close = quote.pc;
+                            if quote.c > 0.0 {
+                                let (ath, atl) = {
+                                    let mut hist = price_history.lock().unwrap();
+                                    let entry = hist
+                                        .entry(symbol.clone())
+                                        .or_insert((quote.c, quote.c));
+                                    if quote.c > entry.0 {
+                                        entry.0 = quote.c;
+                                    }
+                                    if quote.c < entry.1 {
+                                        entry.1 = quote.c;
+                                    }
+                                    *entry
+                                };
+
+                                let now = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_secs();
+
+                                let msg = ServerMessage::PriceUpdate {
+                                    ticker: symbol.clone(),
+                                    name: name.to_string(),
+                                    ticker_type: "stock".to_string(),
+                                    price: quote.c,
+                                    change: quote.change,
+                                    change_pct: quote.change_pct,
+                                    updated_at: now,
+                                    volume: None,
+                                    avg_volume: None,
+                                    market_cap: metrics.market_capitalization,
+                                    turnover: None,
+                                    turnover_rate: None,
+                                    pe_ratio: metrics.pe_basic_ex_extra_ttm,
+                                    eps: metrics.eps_ttm,
+                                    total_shares: metrics.share_outstanding,
+                                    float_shares: None,
+                                    all_time_high: ath,
+                                    all_time_low: atl,
+                                };
+                                state.registry.lock().unwrap().publish(&symbol, msg);
+                            }
+                        }
+                    }
+
+                    stock_cache
+                        .lock()
+                        .unwrap()
+                        .insert(symbol.clone(), CachedStockInfo { prev_close, metrics });
+                    tracing::info!("Bootstrapped Finnhub quote & metrics for {symbol}");
+
+                    // Stay well under 60 req/min during initial burst
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        });
+    }
+
+    // Task 2: Real-time Finnhub WebSocket stream (50 tickers, 0 polling)
+    tokio::spawn(async move {
+        let url = format!("wss://ws.finnhub.io/?token={}", api_key);
+
+        loop {
+            tracing::info!("Connecting to Finnhub upstream WebSocket...");
+            match tokio_tungstenite::connect_async(&url).await {
+                Ok((mut ws_stream, _)) => {
+                    tracing::info!("Connected to Finnhub WebSocket!");
+
+                    for symbol in &master_symbols {
+                        let sub = serde_json::json!({
+                            "type": "subscribe",
+                            "symbol": symbol,
+                        });
+                        if ws_stream
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                sub.to_string().into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            tracing::error!("Failed to subscribe to {symbol} on Finnhub WS");
+                            break;
+                        }
+                    }
+                    tracing::info!(
+                        "Subscribed to {} stock tickers on Finnhub WS",
+                        master_symbols.len()
+                    );
+
+                    while let Some(msg) = ws_stream.next().await {
+                        let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = msg else {
+                            continue;
+                        };
+                        let Ok(ws_msg) = serde_json::from_str::<FinnhubWsMessage>(&text) else {
+                            continue;
+                        };
+                        if ws_msg.msg_type != "trade" {
+                            continue;
+                        }
+                        let Some(trades) = ws_msg.data else {
+                            continue;
+                        };
+
+                        for trade in trades {
+                            if trade.p <= 0.0 || !trade.p.is_finite() {
+                                continue;
+                            }
+                            let Some(name) = ticker_name(&trade.s) else {
+                                continue;
+                            };
+
+                            let cached = stock_cache.lock().unwrap().get(&trade.s).cloned();
+                            let (change, change_pct, metrics) = match cached {
+                                Some(info) => {
+                                    let (chg, chg_pct) = match info.prev_close {
+                                        Some(pc) if pc > 0.0 => {
+                                            let diff = trade.p - pc;
+                                            (Some(diff), Some((diff / pc) * 100.0))
+                                        }
+                                        _ => (None, None),
+                                    };
+                                    (chg, chg_pct, info.metrics)
+                                }
+                                None => (None, None, MetricDetails::default()),
+                            };
+
+                            let (ath, atl) = {
+                                let mut hist = price_history.lock().unwrap();
+                                let entry = hist
+                                    .entry(trade.s.clone())
+                                    .or_insert((trade.p, trade.p));
+                                if trade.p > entry.0 {
+                                    entry.0 = trade.p;
+                                }
+                                if trade.p < entry.1 {
+                                    entry.1 = trade.p;
+                                }
+                                *entry
+                            };
+
+                            let msg = ServerMessage::PriceUpdate {
+                                ticker: trade.s.clone(),
+                                name: name.to_string(),
+                                ticker_type: "stock".to_string(),
+                                price: trade.p,
+                                change,
+                                change_pct,
+                                updated_at: trade.t / 1000,
+                                volume: Some(trade.v),
+                                avg_volume: None,
+                                market_cap: metrics.market_capitalization,
+                                turnover: None,
+                                turnover_rate: None,
+                                pe_ratio: metrics.pe_basic_ex_extra_ttm,
+                                eps: metrics.eps_ttm,
+                                total_shares: metrics.share_outstanding,
+                                float_shares: None,
+                                all_time_high: ath,
+                                all_time_low: atl,
+                            };
+
+                            state.registry.lock().unwrap().publish(&trade.s, msg);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Finnhub WS failed: {e}. Retrying in 5s...");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    });
 }
 
 // ---------- SERVER ----------
@@ -600,13 +816,13 @@ async fn main() {
     tracing_subscriber::fmt::init();
     dotenvy::dotenv().ok();
 
-
     let state = Arc::new(AppState {
         registry: Mutex::new(Registry::new()),
         next_id: AtomicU64::new(1),
     });
 
-    let finnhub_key = env::var("Finnhubapi").expect("Finnhubapi environment variable not set in .env!");
+    let finnhub_key =
+        env::var("Finnhubapi").expect("Finnhubapi environment variable not set in .env!");
     tracing::info!("Loaded Finnhub API key of length: {}", finnhub_key.len());
 
     spawn_binance_feed(state.clone());
@@ -614,8 +830,10 @@ async fn main() {
 
     let app = Router::new().route("/ws", get(ws_handler)).with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await.unwrap();
-    tracing::info!("listening on ws://127.0.0.1:3000/ws");
+    let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    tracing::info!("listening on ws://{addr}/ws");
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -626,7 +844,6 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-// Takes a parsed message, updates the registry, decides the reply.
 fn handle_client_message(
     parsed: Result<ClientMessage, String>,
     id: ConnId,
@@ -659,28 +876,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     tracing::info!("conn {id} connected");
 
-    // Split the connection: one half receives, one half sends.
     let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<ServerMessage>(256);
 
-    // This connection's outgoing queue (up to 100 messages).
-    let (tx, mut rx) = mpsc::channel::<ServerMessage>(100);
-
-    // Register the connection with the entrance of its queue.
     state.registry.lock().unwrap().add_connection(id, tx.clone());
 
-    // WRITER: takes messages from the queue, sends them as MessagePack bytes.
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let Ok(bytes) = rmp_serde::to_vec_named(&msg) else {
                 continue;
             };
             if ws_sender.send(Message::Binary(bytes.into())).await.is_err() {
-                break; // client is gone
+                break;
             }
         }
     });
 
-    // READER: listens to the client.
     while let Some(Ok(msg)) = ws_receiver.next().await {
         let parsed = match msg {
             Message::Text(text) => {
@@ -694,11 +905,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         };
 
         let reply = handle_client_message(parsed, id, &state);
-        // Replies use the same queue as price updates.
         let _ = tx.try_send(reply);
     }
 
-    // Client left: clean up.
     state.registry.lock().unwrap().remove_connection(id);
     writer.abort();
     tracing::info!("conn {id} disconnected");
